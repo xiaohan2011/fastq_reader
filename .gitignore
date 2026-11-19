@@ -2,3 +2,5 @@ __pycache__/
 *.py[cod]
 .ipynb_checkpoints/
 .venv/
+.idea/
+.DS_Store
