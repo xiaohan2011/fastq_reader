@@ -29,7 +29,7 @@ WORKFLOW_VERSION = 1
 ID_PARSER_VERSION = "plasmidsaurus-v2"
 REPORT_FIELDS = (
     "sample_id", "fastq", "reference", "action", "status", "reads",
-    "summary_csv", "histogram_png", "bam", "bai", "alignment_log", "igv_session", "combined_igv_session", "message",
+    "summary_csv", "histogram_png", "bam", "bai", "alignment_log", "feature_bed", "igv_session", "combined_igv_session", "message",
 )
 
 
@@ -170,7 +170,54 @@ def fingerprint(path: Path) -> dict:
     return {"path": str(path.resolve()), "size": stat.st_size, "mtime_ns": stat.st_mtime_ns}
 
 
-def write_igv_session(reference: Path, bam: Path | list[Path], session: Path, *, overwrite: bool = False) -> Path:
+def snapgene_feature_track(reference: Path, source: Path | None) -> Path | None:
+    """Write annotations in the exact coordinate system of the alignment FASTA."""
+    bed = reference.with_suffix(".features.bed")
+    if source is None or source.suffix.lower() != ".dna" or not source.is_file():
+        return bed if bed.is_file() and bed.stat().st_size else None
+
+    from Bio import SeqIO
+
+    with source.open("rb") as handle:
+        record = SeqIO.read(handle, "snapgene")
+    with reference.open() as handle:
+        contig = SeqIO.read(handle, "fasta")
+    if record.seq != contig.seq:
+        raise ValueError(f"SnapGene sequence no longer matches the alignment reference: {source}")
+
+    rows = []
+    for feature in record.features:
+        if feature.location is None:
+            continue
+        label = feature.qualifiers.get("label") or [feature.type]
+        label = label if isinstance(label, str) else label[0]
+        name = " ".join(str(label).split()) or feature.type
+        for part in feature.location.parts:
+            start, end = int(part.start), int(part.end)
+            if not 0 <= start < end <= len(contig):
+                raise ValueError(f"Feature {name!r} is outside the reference: {source}")
+            strand = {1: "+", -1: "-"}.get(part.strand, ".")
+            rows.append((start, end, name, strand))
+    if not rows:
+        bed.unlink(missing_ok=True)
+        return None
+
+    content = "".join(f"{contig.id}\t{start}\t{end}\t{name}\t0\t{strand}\n"
+                      for start, end, name, strand in sorted(rows))
+    if not bed.is_file() or bed.read_text(encoding="utf-8") != content:
+        with tempfile.NamedTemporaryFile(dir=bed.parent, delete=False) as handle:
+            temporary = Path(handle.name)
+            try:
+                handle.write(content.encode("utf-8"))
+                handle.close()
+                temporary.replace(bed)
+            finally:
+                temporary.unlink(missing_ok=True)
+    return bed
+
+
+def write_igv_session(reference: Path, bam: Path | list[Path], session: Path, *,
+                      overwrite: bool = False, feature_source: Path | None = None) -> Path:
     """Create an IGV desktop XML session with paths relative to the session file."""
     bams = [bam] if isinstance(bam, Path) else bam
     if not bams:
@@ -183,24 +230,53 @@ def write_igv_session(reference: Path, bam: Path | list[Path], session: Path, *,
         if not shutil.which("samtools"):
             raise RuntimeError("samtools is required to index the IGV reference FASTA")
         subprocess.run(["samtools", "faidx", str(reference)], check=True)
-    # Keep sessions users have already customized unless they request overwrite.
+    track = reference.with_suffix(".features.bed")
+    bed = snapgene_feature_track(reference, feature_source)
+    bed_path = Path(os.path.relpath(track, session.parent)).as_posix()
+
+    def is_feature_path(value):
+        if not value:
+            return False
+        resource = Path(value)
+        if not resource.is_absolute():
+            resource = session.parent / resource
+        return os.path.normcase(str(resource.resolve())) == os.path.normcase(str(track.resolve()))
+
     if session.is_file() and session.stat().st_size > 0 and not overwrite:
-        return session
-    with fasta_index.open() as handle:
-        first_contig = handle.readline().rstrip("\n").split("\t")
-    if len(first_contig) < 2 or int(first_contig[1]) < 1:
-        raise ValueError(f"Invalid FASTA index: {fasta_index}")
-    root = ET.Element("Session", {
-        "genome": Path(os.path.relpath(reference, session.parent)).as_posix(),
-        "locus": f"{first_contig[0]}:1-{first_contig[1]}",
-        "version": "8",
-    })
-    resources = ET.SubElement(root, "Resources")
-    for alignment in bams:
-        ET.SubElement(resources, "Resource", {
-            "path": Path(os.path.relpath(alignment, session.parent)).as_posix(),
-            "name": alignment.name.removesuffix("_sorted.bam"),
+        root = ET.parse(session).getroot()
+        resources = root.find("Resources")
+        if resources is None:
+            resources = ET.SubElement(root, "Resources")
+        existing = [item for item in resources if is_feature_path(item.get("path"))]
+        if (bool(existing) == bool(bed)) and len(existing) <= 1:
+            return session
+        for item in existing:
+            resources.remove(item)
+        if not bed:
+            # Remove only tracks backed by this deleted annotation resource;
+            # leave the user's other panels and view settings intact.
+            for panel in root.findall(".//Panel"):
+                for item in list(panel):
+                    if item.tag == "Track" and is_feature_path(item.get("id")):
+                        panel.remove(item)
+    else:
+        with fasta_index.open() as handle:
+            first_contig = handle.readline().rstrip("\n").split("\t")
+        if len(first_contig) < 2 or int(first_contig[1]) < 1:
+            raise ValueError(f"Invalid FASTA index: {fasta_index}")
+        root = ET.Element("Session", {
+            "genome": Path(os.path.relpath(reference, session.parent)).as_posix(),
+            "locus": f"{first_contig[0]}:1-{first_contig[1]}",
+            "version": "8",
         })
+        resources = ET.SubElement(root, "Resources")
+        for alignment in bams:
+            ET.SubElement(resources, "Resource", {
+                "path": Path(os.path.relpath(alignment, session.parent)).as_posix(),
+                "name": alignment.name.removesuffix("_sorted.bam"),
+            })
+    if bed:
+        ET.SubElement(resources, "Resource", {"path": bed_path, "name": "SnapGene features"})
     ET.indent(root, space="  ")
     temporary = session.with_name(session.name + ".tmp")
     ET.ElementTree(root).write(temporary, encoding="utf-8", xml_declaration=True)
@@ -220,6 +296,10 @@ def combined_igv_sessions(output: Path, rows: list[dict], *, overwrite: bool = F
             digest = hashlib.sha256()
             for block in iter(lambda: handle.read(1024 * 1024), b""):
                 digest.update(block)
+        bed = reference.with_suffix(".features.bed")
+        if bed.is_file():
+            digest.update(b"\0")
+            digest.update(bed.read_bytes())
         groups[digest.hexdigest()].append((row, reference, bam))
     sessions = {}
     labels = Counter()
@@ -261,7 +341,7 @@ def create_igv_sessions(output_dir: str | Path, *, overwrite: bool = False) -> p
         prefix = bam.name[:-len("_sorted.bam")]
         reference = output / f"{prefix}_reference.fasta"
         session = output / f"{prefix}_igv.xml"
-        row = {"sample_id": sample_id(bam), "bam": str(bam), "reference": "", "igv_session": "", "status": "failed", "message": ""}
+        row = {"sample_id": sample_id(bam), "bam": str(bam), "reference": "", "feature_bed": "", "igv_session": "", "status": "failed", "message": ""}
         marker = output / f".{prefix}_complete.json"
         if marker.is_file():
             try:
@@ -269,7 +349,11 @@ def create_igv_sessions(output_dir: str | Path, *, overwrite: bool = False) -> p
             except (ValueError, KeyError, TypeError):
                 pass
         try:
-            write_igv_session(reference, bam, session, overwrite=overwrite)
+            write_igv_session(reference, bam, session, overwrite=overwrite,
+                              feature_source=Path(row["reference"]) if row["reference"] else None)
+            bed = reference.with_suffix(".features.bed")
+            if bed.is_file() and bed.stat().st_size:
+                row["feature_bed"] = str(bed)
             row.update(status="ready", igv_session=str(session))
         except Exception as error:
             row["message"] = f"{type(error).__name__}: {error}"
@@ -308,6 +392,7 @@ def process_sample(
         "bai": f"{prefix}_sorted.bam.bai",
         "alignment_log": f"{prefix}_alignment.log",
         "fasta_index": f"{prefix}_reference.fasta.fai",
+        "feature_bed": f"{prefix}_reference.features.bed",
         "igv_session": f"{prefix}_igv.xml",
     }
     marker = output / f".{prefix}_complete.json"
@@ -322,19 +407,26 @@ def process_sample(
                 saved = json.loads(marker.read_text())
                 valid = all((output / name).is_file() and (output / name).stat().st_size > 0
                             for name in saved["artifacts"]
-                            if name not in (names["igv_session"], names["fasta_index"]))
+                            if name not in (names["igv_session"], names["fasta_index"], names["feature_bed"]))
                 if saved["signature"] == signature and valid and saved["result"].get("sample_id") == identifier:
                     # Upgrade completed older runs without redoing their alignments.
                     if saved["result"]["status"] == "aligned":
                         write_igv_session(output / names["reference_fasta"], output / names["bam"],
-                                          output / names["igv_session"])
+                                          output / names["igv_session"], feature_source=reference)
                         saved["result"]["igv_session"] = str(output / names["igv_session"])
                         for key in ("igv_session", "fasta_index"):
                             if names[key] not in saved["artifacts"]:
                                 saved["artifacts"].append(names[key])
+                        bed = output / names["feature_bed"]
+                        saved["result"]["feature_bed"] = str(bed) if bed.is_file() and bed.stat().st_size else ""
+                        if saved["result"]["feature_bed"]:
+                            if names["feature_bed"] not in saved["artifacts"]:
+                                saved["artifacts"].append(names["feature_bed"])
+                        elif names["feature_bed"] in saved["artifacts"]:
+                            saved["artifacts"].remove(names["feature_bed"])
                         atomic_json(marker, saved)
                     return dict(saved["result"], action="skipped", igv_session=saved["result"].get("igv_session", ""))
-            except (ValueError, KeyError, TypeError):
+            except (json.JSONDecodeError, KeyError, TypeError):
                 pass
         if marker.exists() or any((output / name).exists() for name in names.values()):
             row["message"] = "Existing outputs are incomplete or inputs/settings changed; use --overwrite to rebuild"
@@ -378,9 +470,13 @@ def process_sample(
                 for key in ("reference_fasta", "bam", "bai", "alignment_log"):
                     publish(key)
                 write_igv_session(output / names["reference_fasta"], output / names["bam"],
-                                  output / names["igv_session"])
+                                  output / names["igv_session"], feature_source=reference)
                 row["igv_session"] = str(output / names["igv_session"])
                 artifacts.extend([names["igv_session"], names["fasta_index"]])
+                bed = output / names["feature_bed"]
+                if bed.is_file() and bed.stat().st_size:
+                    row["feature_bed"] = str(bed)
+                    artifacts.append(names["feature_bed"])
                 row.update(status="aligned", message="QC, alignment and IGV session complete")
         except Exception as error:
             row.update(status="failed", message=f"{type(error).__name__}: {error}")

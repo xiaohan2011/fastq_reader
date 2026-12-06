@@ -220,6 +220,19 @@ the sorted BAM, with its BAM index. It opens at the first reference sequence.
 There is no need to separately choose a genome, load a BAM, or save an initial
 session. You can adjust the view in IGV and use **File → Save Session** afterward.
 
+If the alignment reference is a SnapGene `.dna` file with annotations, the
+individual and combined sessions also load a **SnapGene features** track.
+Keep the generated `*_reference.features.bed` alongside the session, FASTA,
+and BAM files. Multipart features appear as separate BED intervals with the
+same label. The de novo read-back session uses assembly coordinates.
+BED6 coordinates are zero-based and end-exclusive, with the same contig ID as
+the alignment FASTA. Strands are `+`, `-`, or `.` and scores are `0`. Circular
+features crossing the origin are split into valid intervals. Export checks that
+the SnapGene sequence exactly matches the alignment FASTA before writing.
+The `feature_bed` column in the batch/session report gives the annotation path.
+References without annotations produce no BED track. References with different
+annotations are kept in separate combined sessions even if their sequences match.
+
 ### IGV sessions for existing results
 
 To create sessions for BAMs you already generated, without rerunning QC or alignment:
@@ -240,8 +253,17 @@ display(igv_report)
 This scans the output folder for `*_sorted.bam`, uses each corresponding
 `*_reference.fasta`, checks that the `.bam.bai` exists, creates a FASTA index
 with `samtools faidx` if needed, and writes `*_igv.xml`. `igv_session_report.csv`
-lists successes and failures. Existing nonempty sessions are preserved unless
-`--overwrite` (or `overwrite=True`) is supplied.
+lists successes and failures. Existing sessions keep their settings unless
+`--overwrite` (or `overwrite=True`) is supplied. The session generator adds a
+missing SnapGene track when the original reference recorded in the batch metadata
+is accessible or the BED track is already present.
+Deleted BED tracks are regenerated from accessible original SnapGene files on
+matching cached batch runs, without re-aligning reads. Sequence-mismatched
+SnapGene files are rejected. If annotations were deliberately edited, use
+`--igv-only` / `create_igv_sessions(OUTPUT_DIR)` to refresh the annotation export
+without rebuilding the alignments. Keep the original SnapGene file available
+when exporting/regenerating features. Absolute paths in customized sessions are
+recognized as well as generated relative paths, preventing duplicate tracks.
 
 Sessions use paths relative to the XML file, so keep the XML, reference FASTA,
 `.fasta.fai`, BAM, and `.bam.bai` together when moving/downloading the results

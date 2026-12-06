@@ -16,7 +16,8 @@ from unittest.mock import patch
 import pandas as pd
 from PIL import Image
 
-from batch_fastq_reader import create_igv_sessions, main, run_batch, sample_id
+from batch_fastq_reader import (create_igv_sessions, main, prepare_reference, run_batch,
+                               sample_id, snapgene_feature_track, write_igv_session)
 
 
 class BatchTests(unittest.TestCase):
@@ -48,16 +49,160 @@ class BatchTests(unittest.TestCase):
         path.write_text(">plasmid\n" + self.sequence + "\n")
         return path
 
-    def snapgene(self, name):
+    def snapgene(self, name, features=b''):
         def packet(kind, data):
             return struct.pack(">BI", kind, len(data)) + data
         path = self.refs / name
         path.write_bytes(packet(9, struct.pack(">8sHHH", b"SnapGene", 1, 1, 1)) +
-                         packet(0, b"\x01" + self.sequence.encode("ascii")))
+                         packet(0, b"\x01" + self.sequence.encode("ascii")) +
+                         (packet(10, features) if features else b""))
         return path
 
     def run_batch(self, **kwargs):
         return run_batch(self.reads, self.output, self.refs, threads=2, **kwargs)
+
+    def test_snapgene_features_in_individual_combined_and_regenerated_sessions(self):
+        reference = self.snapgene("shared plasmid.dna", b"""
+            <Features>
+              <Feature name="Marker" directionality="2"><Segment range="4-10"/></Feature>
+              <Feature name="Split" directionality="1">
+                <Segment range="1-2"/><Segment range="14999-15000"/>
+              </Feature>
+            </Features>
+        """)
+        self.fastq("1132.fastq")
+        self.fastq("1133.fastq")
+
+        def align_stub(reference_fasta, fastq, bam, log, threads):
+            bam.write_bytes(b"bam")
+            Path(str(bam) + ".bai").write_bytes(b"index")
+            log.write_text("alignment log")
+
+        def index_stub(command, **kwargs):
+            self.assertEqual(command[:2], ["samtools", "faidx"])
+            Path(command[2] + ".fai").write_text("shared_plasmid\t15000\t0\t60\t61\n")
+
+        with patch("batch_fastq_reader.align", side_effect=align_stub), \
+             patch("batch_fastq_reader.shutil.which", return_value="samtools"), \
+             patch("batch_fastq_reader.subprocess.run", side_effect=index_stub):
+            result = self.run_batch(reference_file=reference)
+        self.assertEqual(result["status"].tolist(), ["aligned", "aligned"])
+        bed = self.output / "1132_reference.features.bed"
+        expected = (
+            "shared_plasmid\t0\t2\tSplit\t0\t+\n"
+            "shared_plasmid\t3\t10\tMarker\t0\t-\n"
+            "shared_plasmid\t14998\t15000\tSplit\t0\t+\n"
+        )
+        self.assertEqual(bed.read_text(), expected)
+        session = self.output / "1132_igv.xml"
+        combined = self.output / "shared plasmid_all_reads_igv.xml"
+        for path in (session, combined):
+            resources = ET.parse(path).findall("./Resources/Resource")
+            self.assertEqual([item.get("path") for item in resources if item.get("path").endswith(".bed")],
+                             [bed.name])
+
+        # Upgrade an old session in place and keep its customized locus.
+        old = ET.parse(session)
+        resources = old.find("./Resources")
+        resources.remove(resources[-1])
+        old.getroot().set("locus", "shared_plasmid:4-10")
+        old.write(session, encoding="utf-8")
+        bed.unlink()
+        self.assertTrue(create_igv_sessions(self.output)["status"].eq("ready").all())
+        self.assertEqual(bed.read_text(), expected)
+        self.assertEqual(ET.parse(session).getroot().get("locus"), "shared_plasmid:4-10")
+        self.assertEqual(ET.parse(session).find("./Resources/Resource[@name='SnapGene features']").get("path"),
+                         bed.name)
+
+    def test_feature_bed_wraparound_and_sequence_identity(self):
+        reference = self.snapgene("1183 annotated.dna", b"""
+            <Features>
+              <Feature name="Across origin" directionality="1"><Segment range="14999-2"/></Feature>
+              <Feature name="Reverse &amp; marker" directionality="2"><Segment range="20-30"/></Feature>
+            </Features>
+        """)
+        fasta = self.root / "alignment.fasta"
+        prepare_reference(reference, fasta, "1183")
+        bed = snapgene_feature_track(fasta, reference)
+        rows = [line.split("\t") for line in bed.read_text().splitlines()]
+        self.assertTrue(all(len(row) == 6 for row in rows))
+        self.assertEqual([(r[1], r[2], r[3], r[5]) for r in rows],
+                         [("0", "2", "Across origin", "+"),
+                          ("19", "30", "Reverse & marker", "-"),
+                          ("14998", "15000", "Across origin", "+")])
+        before = bed.stat().st_mtime_ns
+        snapgene_feature_track(fasta, reference)
+        self.assertEqual(bed.stat().st_mtime_ns, before)
+        self.assertEqual(snapgene_feature_track(fasta, self.root / "missing.dna"), bed)
+        fasta.write_text(">different_contig\nACGT\n")
+        with self.assertRaisesRegex(ValueError, "no longer matches"):
+            snapgene_feature_track(fasta, reference)
+        self.assertEqual(bed.stat().st_mtime_ns, before)
+
+    def test_existing_session_keeps_layout_and_removes_stale_annotation_track(self):
+        reference = self.snapgene("1183 reference.dna", b"""
+            <Features><Feature name="Label" directionality="1"><Segment range="1-10"/></Feature></Features>
+        """)
+        fasta = self.root / "alignment.fasta"
+        prepare_reference(reference, fasta, "1183")
+        Path(str(fasta) + ".fai").write_text("1183_reference\t15000\t0\t60\t61\n")
+        bam = self.root / "reads.bam"
+        bam.write_bytes(b"bam")
+        Path(str(bam) + ".bai").write_bytes(b"index")
+        session = self.root / "view.xml"
+        write_igv_session(fasta, bam, session, feature_source=reference)
+        bed = fasta.with_suffix(".features.bed")
+        tree = ET.parse(session)
+        tree.getroot().set("locus", "1183_reference:10-40")
+        feature = tree.find("Resources/Resource[@name='SnapGene features']")
+        feature.set("path", str(bed.resolve()))
+        panel = ET.SubElement(tree.getroot(), "Panel", {"name": "Custom panel"})
+        ET.SubElement(panel, "Track", {"id": str(bed.resolve()), "name": "My annotation style"})
+        tree.write(session)
+        before = session.read_bytes()
+        write_igv_session(fasta, bam, session, feature_source=reference)
+        self.assertEqual(session.read_bytes(), before)
+        # Same sequence, now no annotations: no dangling resource/panel remains.
+        self.snapgene(reference.name)
+        write_igv_session(fasta, bam, session, feature_source=reference)
+        self.assertFalse(bed.exists())
+        tree = ET.parse(session)
+        self.assertIsNone(tree.find("Resources/Resource[@name='SnapGene features']"))
+        self.assertEqual(tree.getroot().get("locus"), "1183_reference:10-40")
+        self.assertEqual(tree.find("Panel").get("name"), "Custom panel")
+        self.assertEqual(tree.findall("Panel/Track"), [])
+
+    @unittest.skipUnless(shutil.which("minimap2") and shutil.which("samtools"), "Alignment tools not installed")
+    def test_real_alignment_bed_session_and_cache_regeneration(self):
+        self.fastq("1183_2-3.fastq.gz")
+        self.fastq("1183_4-6.fastq")
+        self.snapgene("1183 annotated.dna", b"""
+            <Features><Feature name="Marker" directionality="1"><Segment range="1-100"/></Feature></Features>
+        """)
+        result = self.run_batch()
+        self.assertTrue(result["status"].eq("aligned").all())
+        bed = self.output / "1183_2-3_reference.features.bed"
+        self.assertEqual(Path(result.iloc[0]["feature_bed"]), bed)
+        marker = self.output / ".1183_2-3_complete.json"
+        self.assertIn(bed.name, json.loads(marker.read_text())["artifacts"])
+        bam = self.output / "1183_2-3_sorted.bam"
+        before = bam.stat().st_mtime_ns
+        bed.unlink()
+        result = self.run_batch()
+        self.assertTrue(result["action"].eq("skipped").all())
+        self.assertTrue(bed.is_file())
+        self.assertEqual(bam.stat().st_mtime_ns, before)
+        combined = self.output / "1183 annotated_all_reads_igv.xml"
+        resource = ET.parse(combined).find("Resources/Resource[@name='SnapGene features']")
+        self.assertEqual(resource.get("path"), bed.name)
+        fasta = self.output / "1183_2-3_reference.fasta"
+        fasta.write_text(">different_reference\nACGT\n")
+        failed = self.run_batch()
+        row = failed[failed["fastq"].str.endswith("1183_2-3.fastq.gz")].iloc[0]
+        self.assertEqual(row["status"], "failed")
+        self.assertIn("SnapGene sequence no longer matches", row["message"])
+        self.run_batch(qc_only=True, overwrite=True)
+        self.assertFalse(bed.exists())
 
     def test_missing_reference_gzip_qc_and_skip(self):
         self.fastq("1132.fastq.gz")
