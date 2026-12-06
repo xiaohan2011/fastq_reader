@@ -6,8 +6,9 @@ Flye, checks read-back coverage, and optionally compares to a SnapGene/FASTA ref
 
 Analyze Nanopore FASTQ files with a length-sorted CSV and read-length histogram,
 and optionally align reads to a reference with minimap2 and samtools.
-The original single-file notebook (`1_fastq_reader.ipynb`) and interactive shell
-helper (`run_minimap2_ont.sh`) remain available.
+Use [the batch notebook](batch_fastq_reader.ipynb) for folders or single files.
+The [original single-file notebook](archive/1_fastq_reader.ipynb) is archived for
+reference. The interactive shell helper (`run_minimap2_ont.sh`) remains available.
 
 ## Batch processing
 
@@ -53,13 +54,19 @@ until the reference folder has exactly one match for that ID.
 
 ### Installation
 
-Use Python 3.10 or newer:
+From a fresh checkout, install [uv](https://docs.astral.sh/uv/getting-started/installation/)
+and run:
 
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install -r requirements.txt
+uv python install 3.12
+uv sync --locked --group notebook
 ```
+
+This creates the local `.venv` from `uv.lock` and adds Jupyter support. Omit
+`--group notebook` for script use. If the checkout already has a working
+`.venv`, set `UV_PROJECT_ENVIRONMENT` to a separate environment path before
+syncing to preserve it. Run the commands below with the synced interpreter or
+prefix them with `uv run --locked`.
 
 Alignment additionally requires `minimap2` and `samtools` on `PATH`. For example,
 install them with `brew install minimap2 samtools` on macOS, or
@@ -73,6 +80,31 @@ In the prepared cloud environment, dependencies are already installed:
 source /workspace/fastq-reader-local/activate.sh
 cd /workspace/fastq_reader
 ```
+
+### Per-laptop data and tool paths
+
+Keep the checkout outside Dropbox and configure data paths in
+`.fastq-reader.local.json` in the checkout. Git ignores this file. For example:
+
+```json
+{
+  "tool_dirs": ["/path/to/native/tools/bin"],
+  "batch": {"fastq_dir": "~/Dropbox/FASTQ", "output_dir": "~/Dropbox/FASTQ results"},
+  "notebook": {"fastq_dir": "~/Dropbox/FASTQ"},
+  "assembly": {"fastq_file": "~/Dropbox/FASTQ/sample.fastq.gz"}
+}
+```
+
+Use the actual Dropbox path on each laptop. Windows accepts paths such as
+`C:/Users/yourname/Dropbox/FASTQ`; within WSL use Linux paths such as
+`/mnt/c/Users/yourname/Dropbox/FASTQ`. Relative paths are based on the
+checkout. Optional settings include `reference_dir`, `reference_file`, and
+`output_dir` where the corresponding launcher supports them.
+
+The Python workflow looks for native tools on `PATH` and then in `tool_dirs`.
+On Windows, FASTQ QC runs without external tools. For alignment, use native
+`minimap2.exe` and `samtools.exe` where available, or run Python and the tools
+together inside WSL2. Flye and the optional Bash helper use macOS, Linux, or WSL2.
 
 ### Command line
 
@@ -95,22 +127,21 @@ python batch_fastq_reader.py --help
 
 ### Notebook
 
-Install `requirements-notebook.txt` instead of `requirements.txt` if you need
-Jupyter, then open `2_batch_fastq_reader.ipynb` from the repository folder. Set
+Sync with `uv sync --locked --group notebook`, then open `2_batch_fastq_reader.ipynb` from the repository folder. Set
 `FASTQ_DIR`, `REFERENCE_DIR`, and `OUTPUT_DIR` in the settings cell and run the
 notebook. It calls the same implementation as the command line.
 The processing cell reloads the Python module each time and prints its file path,
-so updated matching code is used without relying on a kernel restart. Download
-both the updated notebook and `batch_fastq_reader.py` into the same repository
-folder. Missing-reference messages show the detected ID and searched folder;
+so updated matching code is used without relying on a kernel restart. Keep the
+notebook, `batch_fastq_reader.py`, and `local_settings.py` in the same checkout. Missing-reference messages show the detected ID and searched folder;
 check `REFERENCE_DIR` if the ID is correct. To rebuild older QC-only results,
 use `OVERWRITE = True` once, then restore it to `False`.
 
 ### PyCharm: editable settings and a normal Run button
 
 Open **`run_fastq_reader.py`** together with `batch_fastq_reader.py` in the same
-project. Edit the Settings section, select a Python **3.10 or newer** interpreter
-with `requirements.txt` installed, then right-click `run_fastq_reader.py` and
+project. Edit the Settings section, select the synced interpreter
+(`.venv/bin/python` on macOS or `.venv\Scripts\python.exe` on Windows for
+a default sync), then right-click `run_fastq_reader.py` and
 choose **Run**. No command-line arguments or Jupyter installation are required.
 The launcher supports both folder matching and explicit FASTQ/reference pairing.
 `OUTPUT_DIR = None` automatically creates a nested `results` folder. Minimap2
@@ -325,7 +356,7 @@ as their reference sequence names, rebuild with `--reference-file` and
 ### Validation
 
 ```bash
-python -m unittest discover -s tests -v
+uv run --locked python -m pytest -ra
 ```
 
 Tests cover compressed/plain FASTQ QC, leading-number matching, top-level-only

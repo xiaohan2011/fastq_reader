@@ -35,7 +35,8 @@ samtools --version-only
 ```
 
 In PyCharm, select this environment's Python interpreter. If tools are missing
-from the IDE's PATH, set `TOOL_DIRS` in the launcher to their `bin` directories.
+from the IDE's PATH, list their `bin` directories under `tool_dirs` in
+`.fastq-reader.local.json`.
 Keep the downloaded branch files together in one project folder. No data needs
 to be uploaded to GitHub or the cloud environment.
 
@@ -53,7 +54,8 @@ RESUME = False
 ```
 
 Then run the entire file. `.fastq`, `.fq`, and gzipped variants are supported.
-For Windows paths, use raw strings, e.g. `Path(r"C:\Users\you\data\reads.fastq.gz")`;
+For saved machine-specific paths, use the `assembly` section of
+`.fastq-reader.local.json` (see the README). For Windows paths in Python, use raw strings, e.g. `Path(r"C:\Users\you\data\reads.fastq.gz")`;
 when running in WSL, use Linux paths such as `/mnt/c/Users/you/data/reads.fastq.gz`.
 WSL network shares need to be mounted separately.
 
@@ -112,13 +114,21 @@ results so the relative paths in IGV continue to work.
 
 ## Existing runs and failures
 
-The output directory must be new/empty for a new run. Existing input/output files
-are never deleted automatically. For a failed or completed run with identical
+If the output folder already contains files, a fresh run uses a timestamped
+sibling folder. Existing inputs and outputs are preserved. For a failed or completed run with identical
 inputs/settings, set `RESUME = True` or add `--resume`. A completed run is reused
 when its expected artifacts still exist; an incomplete Flye run resumes using
 Flye's own checkpoints. Inputs are checked by path, size and modification time,
 not full content hashes. If settings or inputs change, select a new output folder.
 Inspect `assembly.log`, `read_back_alignment.log`, and `run_state.json` for failures.
+
+Genome size and initial assembly coverage are optional. If Flye reports zero
+disjointigs and an overlap-based coverage above 100×, the workflow retries once
+at 100× initial coverage unless you set a coverage limit yourself. If no size was
+provided, it estimates size from total read bases divided by the reported overlap
+coverage. This is approximate, especially for mixtures or uneven coverage.
+The retry uses a separate `flye_retry/` directory and records its settings in
+`run_state.json`. Other errors are reported directly.
 
 ## Validation
 

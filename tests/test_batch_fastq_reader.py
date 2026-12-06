@@ -3,7 +3,8 @@
 import gzip
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
+import ntpath
 import random
 import shutil
 import struct
@@ -16,7 +17,7 @@ from unittest.mock import patch
 import pandas as pd
 from PIL import Image
 
-from batch_fastq_reader import (create_igv_sessions, main, prepare_reference, run_batch,
+from batch_fastq_reader import (create_igv_sessions, igv_resource_path, main, prepare_reference, run_batch,
                                sample_id, snapgene_feature_track, write_igv_session)
 
 
@@ -24,7 +25,7 @@ class BatchTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
-        self.root = Path(self.temporary.name)
+        self.root = Path(self.temporary.name).resolve()
         self.reads = self.root / "reads"
         self.refs = self.root / "references"
         self.output = self.root / "output"
@@ -172,6 +173,32 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(tree.find("Panel").get("name"), "Custom panel")
         self.assertEqual(tree.findall("Panel/Track"), [])
 
+    def test_feature_session_uses_configured_tool_and_cross_drive_paths(self):
+        source = self.snapgene("1183 reference.dna", b"""
+            <Features><Feature name="Marker" directionality="1"><Segment range="1-20"/></Feature></Features>
+        """)
+        fasta = self.root / "alignment.fasta"
+        prepare_reference(source, fasta, "1183")
+        bam = self.root / "reads.bam"
+        bam.write_bytes(b"bam")
+        Path(str(bam) + ".bai").write_bytes(b"index")
+        configured_tool = str(self.root / "local tools" / "samtools.exe")
+
+        def index_stub(command, **kwargs):
+            self.assertEqual(command[:2], [configured_tool, "faidx"])
+            Path(command[2] + ".fai").write_text("1183_reference\t15000\t0\t60\t61\n")
+
+        session = self.root / "session.xml"
+        with patch("batch_fastq_reader.find_tool", return_value=configured_tool), \
+             patch("batch_fastq_reader.subprocess.run", side_effect=index_stub), \
+             patch("batch_fastq_reader.os.path.relpath", side_effect=ValueError("different Windows drives")):
+            write_igv_session(fasta, bam, session, feature_source=source)
+        root = ET.parse(session).getroot()
+        self.assertEqual(root.get("genome"), fasta.as_posix())
+        resources = root.findall("Resources/Resource")
+        self.assertEqual(resources[0].get("path"), bam.as_posix())
+        self.assertEqual(resources[1].get("path"), fasta.with_suffix(".features.bed").as_posix())
+
     @unittest.skipUnless(shutil.which("minimap2") and shutil.which("samtools"), "Alignment tools not installed")
     def test_real_alignment_bed_session_and_cache_regeneration(self):
         self.fastq("1183_2-3.fastq.gz")
@@ -203,6 +230,12 @@ class BatchTests(unittest.TestCase):
         self.assertIn("SnapGene sequence no longer matches", row["message"])
         self.run_batch(qc_only=True, overwrite=True)
         self.assertFalse(bed.exists())
+
+    def test_igv_paths_across_windows_drives(self):
+        reference = PureWindowsPath("D:/Dropbox/data/reference.fa")
+        session_dir = PureWindowsPath("C:/local/results")
+        with patch("batch_fastq_reader.os.path.relpath", wraps=ntpath.relpath):
+            self.assertEqual(igv_resource_path(reference, session_dir), reference.as_posix())
 
     def test_missing_reference_gzip_qc_and_skip(self):
         self.fastq("1132.fastq.gz")
@@ -308,6 +341,7 @@ class BatchTests(unittest.TestCase):
         self.assertIn("minimap2 is missing", result.iloc[0]["message"])
         self.assertTrue((self.output / "1132_summary.csv").is_file())
 
+    @unittest.skipIf(os.name == "nt", "Uses a POSIX shell script as the fake mapper")
     @unittest.skipUnless(shutil.which("samtools"), "samtools not installed")
     def test_mapper_failure_keeps_diagnostics_and_continues(self):
         self.fastq("1132.fastq")
